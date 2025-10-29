@@ -1,7 +1,53 @@
-# Tauri + React + Typescript
+# IPTV Player (Tauri + React)
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+A desktop IPTV player prototype built with Tauri 2, React 19, Tailwind CSS, SQLite via `sqlx`, and an MPV playback worker.
 
-## Recommended IDE Setup
+## Prerequisites
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+- Node.js 18+ and Yarn 1.x (`corepack enable` recommended)
+- Rust toolchain with `cargo` (via [rustup](https://rustup.rs))
+- `libmpv` runtime (install with `brew install mpv` on macOS or the equivalent package for your platform)
+
+## Install
+
+```bash
+yarn install
+```
+
+This pulls both frontend dependencies and the Rust CLI tools required by Tauri.
+
+## Development
+
+| Task | Command | Notes |
+| ---- | ------- | ----- |
+| React SPA only | `yarn dev` | Runs Vite on <http://localhost:1420>. Playback commands will fail without MPV. |
+| Full Tauri app | `yarn tauri dev` | Builds the Rust backend, launches the desktop shell, and starts the Vite dev server. |
+
+During the first run the app creates `channels.db` inside the Tauri app config directory and seeds nothing by default. Use the sidebar import button or the channel form to populate records.
+
+## Verification
+
+```bash
+yarn tsc --noEmit   # Type-check the React code
+cargo check         # Validate the Rust backend
+```
+
+## Building
+
+```bash
+yarn build          # Bundles the React frontend
+yarn tauri build    # Produces a platform-specific desktop bundle
+```
+
+Built binaries target the default Tauri output directory (`src-tauri/target`).
+
+## Channel Management
+
+- `Import Samples` loads a hardcoded preset into SQLite (useful for testing).
+- The form below the player lets you add custom streams (name, URL, logo, and group).
+- Each channel row exposes `Play` and `Delete`; playback buttons dispatch `play_channel`, `pause_channel`, `stop_channel`, and `set_volume` commands to the Rust MPV worker, with state updates delivered back to React via Tauri events (`playing`, `paused`, `stopped`).
+
+## Troubleshooting
+
+- If `yarn tauri dev` errors with “libmpv not found”, ensure MPV is installed and visible on your PATH/LD_LIBRARY_PATH.
+- To reset the channel list, delete the generated `channels.db` file from your platform’s Tauri config directory (macOS: `~/Library/Application Support/com.dylanb.iptv-player/`).

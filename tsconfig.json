@@ -13,6 +13,9 @@
     "isolatedModules": true,
     "noEmit": true,
     "jsx": "react-jsx",
+    "paths": {
+      "@tauri-apps/api/tauri": ["./node_modules/@tauri-apps/api/core"]
+    },
 
     /* Linting */
     "strict": true,
