@@ -1,47 +1,134 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/tauri";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import ChannelList, {
-  CHANNEL_IMPORT_PRESET,
-  type ChannelRecord,
-  type ChannelSeed,
-} from "./components/ChannelList";
+import ChannelList, { type ChannelRecord } from "./components/ChannelList";
+import Hls from "hls.js";
 
-type PlaybackControl = {
-  id: "volume" | "fullscreen";
-  label: string;
-  icon: ReactNode;
+type Toast = {
+  id: number;
+  message: string;
+  tone: "info" | "success" | "error";
 };
-
-type PlaybackCommand = "play_channel" | "pause_channel" | "stop_channel";
 
 type PlaybackSnapshot = {
-  state: "idle" | "playing" | "paused" | "stopped";
+  state: "idle" | "loading" | "playing" | "paused" | "stopped";
   url?: string | null;
 };
 
-type PlaybackEventPayload = {
-  url?: string | null;
+type XtreamImportResult = {
+  inserted: number;
+  skipped: number;
+  total_remote: number;
+  expires_at?: number | null;
+  account_status?: string | null;
+};
+
+type AccountRecord = {
+  id: number;
+  name: string;
+  server_url: string;
+  username: string;
+  status?: string | null;
+  expires_at?: number | null;
 };
 
 const PLACEHOLDER_POSTER =
   "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20640%20360'%20fill='none'%3E%3Crect%20width='640'%20height='360'%20rx='28'%20fill='%231f2937'/%3E%3Crect%20x='40'%20y='52'%20width='560'%20height='256'%20rx='24'%20fill='%23111a27'/%3E%3Cpath%20d='M272%20140l96%2040-96%2040V140Z'%20fill='%232563eb'/%3E%3Ctext%20x='50%25'%20y='310'%20fill='%23e2e8f0'%20font-size='28'%20font-family='system-ui'%20text-anchor='middle'%3ENo%20Stream%20Loaded%3C/text%3E%3C/svg%3E";
 
-const playbackControls: PlaybackControl[] = [
-  { id: "volume", label: "Volume", icon: createVolumeIcon() },
-  { id: "fullscreen", label: "Fullscreen", icon: createFullscreenIcon() },
-];
-
 function App() {
   const [channels, setChannels] = useState<ChannelRecord[]>([]);
+  const [accounts, setAccounts] = useState<AccountRecord[]>([]);
   const [selectedChannelId, setSelectedChannelId] = useState<number | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [playbackStatus, setPlaybackStatus] = useState<PlaybackSnapshot>({ state: "idle" });
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [categoryQuery, setCategoryQuery] = useState("");
+  const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
+  const [selectedAccountId, setSelectedAccountId] = useState<number | null>(null);
+  const [mediaType, setMediaType] = useState<"all" | "live" | "vod" | "series">("all");
+  const [activeTab, setActiveTab] = useState<"player" | "library" | "accounts">("player");
+
+  const handlePlayChannel = useCallback(
+    async (channel: ChannelRecord) => {
+      if (!channel.url) {
+        pushToast({ tone: "error", message: "Channel URL missing." });
+        return;
+      }
+      setSelectedChannelId(channel.id);
+      setPlaybackStatus({ state: "loading", url: channel.url });
+      try {
+        const proxied = await invoke<string>("create_proxy_session", { url: channel.url });
+        setPlaybackStatus({ state: "loading", url: proxied });
+      } catch (error) {
+        console.error("[App] Failed to prepare proxy", error);
+        pushToast({ tone: "error", message: "Failed to prepare stream proxy." });
+        setPlaybackStatus({ state: "stopped", url: channel.url });
+      }
+    },
+    [pushToast],
+  );
+
+  const pushToast = useCallback((toast: Omit<Toast, "id">) => {
+    setToasts((prev) => {
+      const nextId = prev.length > 0 ? prev[prev.length - 1].id + 1 : 1;
+      return [...prev, { ...toast, id: nextId }];
+    });
+  }, []);
+
+  useEffect(() => {
+    if (toasts.length === 0) return;
+    const timers = toasts.map((toast) =>
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== toast.id));
+      }, 4000),
+    );
+    return () => timers.forEach(clearTimeout);
+  }, [toasts]);
 
   const selectedChannel = useMemo(
     () => channels.find((channel) => channel.id === selectedChannelId),
     [channels, selectedChannelId],
   );
+
+  const baseChannels = useMemo(() => {
+    return channels.filter((channel) => {
+      const accountMatch = selectedAccountId ? channel.account_id === selectedAccountId : true;
+      const mediaMatch =
+        mediaType === "all" ? true : (channel.media_type ?? "live").toLowerCase() === mediaType;
+      return accountMatch && mediaMatch;
+    });
+  }, [channels, mediaType, selectedAccountId]);
+
+  const categories = useMemo(() => {
+    const counts = new Map<string, number>();
+    baseChannels.forEach((channel) => {
+      const name = channel.group_name ?? "Uncategorised";
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    });
+    const query = categoryQuery.trim().toLowerCase();
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .filter((cat) => cat.name.toLowerCase().includes(query))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [baseChannels, categoryQuery]);
+
+  const categoryFiltered = useMemo(() => {
+    return selectedCategory
+      ? baseChannels.filter((channel) => (channel.group_name ?? "Uncategorised") === selectedCategory)
+      : baseChannels;
+  }, [baseChannels, selectedCategory]);
+
+  const filteredChannels = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    if (!query) return categoryFiltered;
+    return categoryFiltered.filter((channel) => {
+      const haystack = `${channel.name} ${channel.group_name ?? ""} ${channel.account_name ?? ""}`
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+  }, [categoryFiltered, searchQuery]);
+
+  const visibleChannels = useMemo(() => filteredChannels.slice(0, 500), [filteredChannels]);
 
   const refreshChannels = useCallback(async () => {
     try {
@@ -55,71 +142,35 @@ function App() {
       }
     } catch (error) {
       console.error("[App] Failed to load channels", error);
+      pushToast({ tone: "error", message: "Failed to load channels" });
     } finally {
       setIsLoading(false);
     }
-  }, [selectedChannelId]);
+  }, [pushToast, selectedChannelId]);
+
+  const refreshAccounts = useCallback(async () => {
+    try {
+      const result = await invoke<AccountRecord[]>("get_accounts");
+      setAccounts(result);
+    } catch (error) {
+      console.error("[App] Failed to load accounts", error);
+      pushToast({ tone: "error", message: "Failed to load accounts" });
+    }
+  }, [pushToast]);
 
   useEffect(() => {
     void refreshChannels();
-  }, [refreshChannels]);
+    void refreshAccounts();
+  }, [refreshAccounts, refreshChannels]);
 
   useEffect(() => {
-    let active = true;
-    const unlistenFns: UnlistenFn[] = [];
-
-    const attach = async (eventName: string, state: PlaybackSnapshot["state"]) => {
-      const unlisten = await listen<PlaybackEventPayload>(eventName, (event) => {
-        if (!active) {
-          return;
-        }
-        const payload = event.payload;
-        setPlaybackStatus({
-          state,
-          url: payload?.url ?? null,
-        });
-      });
-
-      if (!active) {
-        unlisten();
-        return;
-      }
-
-      unlistenFns.push(unlisten);
-    };
-
-    void (async () => {
-      await attach("playing", "playing");
-      await attach("paused", "paused");
-      await attach("stopped", "stopped");
-    })();
-
-    return () => {
-      active = false;
-      unlistenFns.forEach((unlisten) => unlisten());
-    };
-  }, []);
-
-  const handleImportSamples = useCallback(async () => {
-    try {
-      setIsLoading(true);
-      await Promise.all(
-        CHANNEL_IMPORT_PRESET.map((channel) =>
-          invoke("add_channel", {
-            name: channel.name,
-            url: channel.url,
-            logo: channel.logo,
-            group_name: channel.group_name,
-          }),
-        ),
-      );
-      await refreshChannels();
-    } catch (error) {
-      console.error("[App] Failed to import sample channels", error);
-    } finally {
-      setIsLoading(false);
+    if (
+      selectedCategory &&
+      !categories.some((category) => category.name === selectedCategory)
+    ) {
+      setSelectedCategory(null);
     }
-  }, [refreshChannels]);
+  }, [categories, selectedCategory]);
 
   const handleDeleteChannel = useCallback(
     async (channel: ChannelRecord) => {
@@ -129,33 +180,118 @@ function App() {
         await refreshChannels();
       } catch (error) {
         console.error("[App] Failed to delete channel", error);
+        pushToast({ tone: "error", message: "Failed to delete channel" });
       } finally {
         setIsLoading(false);
       }
     },
-    [refreshChannels],
+    [pushToast, refreshChannels],
   );
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-900/95 text-slate-100 lg:flex-row">
       <ChannelList
-        channels={channels}
+        channels={visibleChannels}
         activeChannelId={selectedChannel?.id}
         onChannelSelected={(channel) => setSelectedChannelId(channel.id)}
         onChannelDeleted={handleDeleteChannel}
-        onImportSample={channels.length === 0 ? handleImportSamples : undefined}
+        onChannelPlay={async (channel) => {
+          await handlePlayChannel(channel);
+        }}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        categoryQuery={categoryQuery}
+        onCategoryQueryChange={setCategoryQuery}
+        categories={categories}
+        selectedCategory={selectedCategory}
+        onSelectCategory={setSelectedCategory}
+        onClearCategory={() => setSelectedCategory(null)}
+        accounts={accounts}
+        selectedAccountId={selectedAccountId}
+        onSelectAccount={setSelectedAccountId}
+        mediaType={mediaType}
+        onMediaTypeChange={setMediaType}
+        onChannelPlay={async (channel) => {
+          await handlePlayChannel(channel);
+        }}
       />
 
       <div className="flex flex-1 flex-col">
-        <TopBar channel={selectedChannel} isLoading={isLoading} playback={playbackStatus} />
+        <TopBar
+          channel={selectedChannel}
+          isLoading={isLoading}
+          playback={playbackStatus}
+        />
         <main className="flex-1 space-y-6 overflow-y-auto p-4 lg:p-6">
-          <VideoPlayer channel={selectedChannel} playback={playbackStatus} />
-          <ChannelImportForm onChannelAdded={refreshChannels} preset={CHANNEL_IMPORT_PRESET} />
+          <TabNav active={activeTab} onChange={setActiveTab} />
+
+          {activeTab === "player" && (
+            <>
+              <VideoPlayer
+                channel={selectedChannel}
+                playback={playbackStatus}
+                onPlaybackChange={setPlaybackStatus}
+                notify={pushToast}
+              />
+            </>
+          )}
+
+          {activeTab === "accounts" && (
+            <>
+              <XtreamImportForm
+                onImported={async () => {
+                  await refreshAccounts();
+                  await refreshChannels();
+                }}
+                notify={pushToast}
+              />
+              <AccountList
+                accounts={accounts}
+                onDeleted={async () => {
+                  await refreshAccounts();
+                  await refreshChannels();
+                }}
+                notify={pushToast}
+              />
+              <ChannelImportForm
+                onChannelAdded={refreshChannels}
+                notify={pushToast}
+                accounts={accounts}
+              />
+            </>
+          )}
         </main>
         <Footer
           channelName={selectedChannel?.name ?? "Unknown Channel"}
           playback={playbackStatus}
         />
+        <ToastStack toasts={toasts} />
+      </div>
+    </div>
+  );
+}
+
+function ToastStack({ toasts }: { toasts: Toast[] }) {
+  if (toasts.length === 0) return null;
+  return (
+    <div className="pointer-events-none fixed inset-x-0 bottom-4 z-50 flex justify-center px-4">
+      <div className="flex w-full max-w-md flex-col gap-2">
+        {toasts.map((toast) => {
+          const toneStyles =
+            toast.tone === "success"
+              ? "border-emerald-500/60 bg-emerald-900/70 text-emerald-50"
+              : toast.tone === "error"
+                ? "border-rose-500/60 bg-rose-900/70 text-rose-50"
+                : "border-slate-500/60 bg-slate-800/80 text-slate-50";
+          return (
+            <div
+              key={toast.id}
+              className={`pointer-events-auto rounded-lg border px-3 py-2 text-sm shadow-lg backdrop-blur ${toneStyles}`}
+            >
+              {toast.message}
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -173,40 +309,6 @@ function TopBar({
   const channelName = channel?.name ?? "Unknown Channel";
   const statusLabel = formatPlaybackStatus(playback);
 
-  const sendCommand = useCallback(
-    async (command: PlaybackCommand, args?: Record<string, unknown>) => {
-      try {
-        const result = await invoke(command, args);
-        console.info(`[Tauri] ${command} succeeded`, { args, result });
-      } catch (error) {
-        console.error(`[Tauri] ${command} failed`, error);
-      }
-    },
-    [],
-  );
-
-  const handlePlay = useCallback(
-    () => {
-      if (!channel?.url) {
-        console.warn("[TopBar] No channel URL available for play_channel");
-        return;
-      }
-      void sendCommand("play_channel", { url: channel.url });
-    },
-    [channel?.url, sendCommand],
-  );
-
-  const handlePause = useCallback(() => sendCommand("pause_channel"), [sendCommand]);
-
-  const handleStop = useCallback(() => sendCommand("stop_channel"), [sendCommand]);
-
-  const handleControl = (controlId: PlaybackControl["id"]) => {
-    console.info(`[Playback] ${controlId} pressed for ${channelName}`);
-  };
-
-  const playbackButtonClass =
-    "flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm font-medium text-slate-200 shadow-inner transition hover:border-primary/70 hover:bg-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60";
-
   return (
     <header className="flex flex-col gap-4 border-b border-slate-800 bg-slate-900/80 px-4 py-4 backdrop-blur lg:flex-row lg:items-center lg:justify-between lg:px-6">
       <div>
@@ -214,53 +316,8 @@ function TopBar({
         <h1 className="text-xl font-semibold text-slate-100">{channelName}</h1>
         <p className="text-xs text-slate-400">Status: {statusLabel}</p>
       </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onClick={handlePlay}
-          className={playbackButtonClass}
-          disabled={!channel?.url || isLoading}
-        >
-          <span className="h-5 w-5 text-primary-foreground" aria-hidden="true">
-            {createPlayIcon()}
-          </span>
-          <span>Play</span>
-        </button>
-        <button
-          type="button"
-          onClick={handlePause}
-          className={playbackButtonClass}
-          disabled={isLoading}
-        >
-          <span className="h-5 w-5 text-primary-foreground" aria-hidden="true">
-            {createPauseIcon()}
-          </span>
-          <span>Pause</span>
-        </button>
-        <button
-          type="button"
-          onClick={handleStop}
-          className={playbackButtonClass}
-          disabled={isLoading}
-        >
-          <span className="h-5 w-5 text-primary-foreground" aria-hidden="true">
-            {createStopIcon()}
-          </span>
-          <span>Stop</span>
-        </button>
-        {playbackControls.map((control) => (
-          <button
-            key={control.id}
-            type="button"
-            onClick={() => handleControl(control.id)}
-            className={playbackButtonClass}
-          >
-            <span className="h-5 w-5 text-primary-foreground" aria-hidden="true">
-              {control.icon}
-            </span>
-            <span>{control.label}</span>
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+        <span>{isLoading ? "Loading…" : "Ready"}</span>
       </div>
     </header>
   );
@@ -269,33 +326,132 @@ function TopBar({
 type VideoPlayerProps = {
   channel?: ChannelRecord;
   playback: PlaybackSnapshot;
+  onPlaybackChange: (snapshot: PlaybackSnapshot) => void;
+  notify: (toast: Omit<Toast, "id">) => void;
 };
 
-function VideoPlayer({ channel, playback }: VideoPlayerProps) {
+function VideoPlayer({
+  channel,
+  playback,
+  onPlaybackChange,
+  notify,
+}: VideoPlayerProps & {
+  onPlaybackChange: (snapshot: PlaybackSnapshot) => void;
+  notify: (toast: Omit<Toast, "id">) => void;
+}) {
   const channelName = channel?.name ?? "Unknown Channel";
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [currentUrl, setCurrentUrl] = useState<string | null>(playback.url ?? null);
+
+  useEffect(() => {
+    setCurrentUrl(playback.url ?? null);
+  }, [playback.url]);
+
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+
+    if (!currentUrl) {
+      videoEl.removeAttribute("src");
+      videoEl.load();
+      onPlaybackChange({ state: "idle", url: null });
+      return;
+    }
+
+    const url = currentUrl;
+    let hls: Hls | null = null;
+
+    const attach = () => {
+      if (videoEl.canPlayType("application/vnd.apple.mpegurl")) {
+        videoEl.src = url;
+        videoEl.load();
+        void videoEl.play().catch((err) => {
+          console.error("[VideoPlayer] play failed", err);
+          notify({
+            tone: "error",
+            message: "Playback blocked. Click play or unmute to start.",
+          });
+          onPlaybackChange({ state: "stopped", url });
+        });
+      } else if (Hls.isSupported()) {
+        hls = new Hls();
+        hls.loadSource(url);
+        hls.attachMedia(videoEl);
+        hls.on(Hls.Events.ERROR, (_, data) => {
+          if (data.fatal) {
+            console.error("[VideoPlayer] HLS fatal error", data);
+            notify({ tone: "error", message: "Stream error. Cannot play this channel." });
+            onPlaybackChange({ state: "stopped", url });
+          }
+        });
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          videoEl.muted = true;
+          void videoEl.play().catch((err) => {
+            console.error("[VideoPlayer] play failed", err);
+            notify({
+              tone: "error",
+              message: "Playback blocked. Click play or unmute to start.",
+            });
+            onPlaybackChange({ state: "stopped", url });
+          });
+        });
+      } else {
+        notify({ tone: "error", message: "HLS not supported in this environment." });
+        onPlaybackChange({ state: "stopped", url });
+      }
+    };
+
+    onPlaybackChange({ state: "loading", url });
+    attach();
+
+    const onPlay = () => onPlaybackChange({ state: "playing", url });
+    const onPause = () => onPlaybackChange({ state: "paused", url });
+    const onEnded = () => onPlaybackChange({ state: "stopped", url });
+    const onError = () => {
+      onPlaybackChange({ state: "stopped", url });
+      notify({ tone: "error", message: "Playback error on this stream." });
+    };
+
+    videoEl.addEventListener("playing", onPlay);
+    videoEl.addEventListener("pause", onPause);
+    videoEl.addEventListener("ended", onEnded);
+    videoEl.addEventListener("error", onError);
+
+    return () => {
+      videoEl.removeEventListener("playing", onPlay);
+      videoEl.removeEventListener("pause", onPause);
+      videoEl.removeEventListener("ended", onEnded);
+      videoEl.removeEventListener("error", onError);
+      if (hls) {
+        hls.destroy();
+      }
+    };
+  }, [currentUrl, notify, onPlaybackChange]);
+
   const playbackLabel = formatPlaybackStatus(playback);
   const indicatorColor = getPlaybackIndicatorColor(playback.state);
-  const badgeLabel = (() => {
-    switch (playback.state) {
-      case "playing":
-        return "Live";
-      case "paused":
-        return "Paused";
-      case "stopped":
-        return "Stopped";
-      default:
-        return "Idle";
-    }
-  })();
+  const badgeLabel =
+    playback.state === "playing"
+      ? "Live"
+      : playback.state === "paused"
+        ? "Paused"
+        : playback.state === "stopped"
+          ? "Stopped"
+          : playback.state === "loading"
+            ? "Loading"
+          : "Idle";
 
   return (
     <section className="mx-auto flex w-full max-w-5xl flex-col gap-4">
       <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-950 shadow-lg">
-        <img
-          src={PLACEHOLDER_POSTER}
-          alt={`Placeholder for ${channelName}`}
-          className="h-full w-full object-cover"
-        />
+        <div className="flex h-full w-full items-center justify-center bg-black text-sm text-slate-200">
+          <div className="space-y-2 text-center">
+            <p className="text-base font-semibold">Playback in MPV window</p>
+            <p className="text-xs text-slate-400">
+              Select a channel to start. MPV will handle the stream in its window.
+            </p>
+          </div>
+        </div>
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/10 to-transparent" />
         <div className="absolute bottom-4 left-4 right-4 flex items-center justify-between rounded-lg bg-slate-950/70 px-4 py-3 text-sm text-slate-200 backdrop-blur">
           <div>
@@ -325,16 +481,435 @@ function VideoPlayer({ channel, playback }: VideoPlayerProps) {
 
 type ChannelImportFormProps = {
   onChannelAdded: () => Promise<void> | void;
-  preset: ChannelSeed[];
+  notify: (toast: Omit<Toast, "id">) => void;
+  accounts: AccountRecord[];
 };
 
-function ChannelImportForm({ onChannelAdded, preset }: ChannelImportFormProps) {
-  const [formState, setFormState] = useState<ChannelSeed>({
+type XtreamImportFormProps = {
+  onImported: () => Promise<void> | void;
+  notify: (toast: Omit<Toast, "id">) => void;
+};
+
+type AccountListProps = {
+  accounts: AccountRecord[];
+  onDeleted: () => Promise<void> | void;
+  notify: (toast: Omit<Toast, "id">) => void;
+};
+
+type SearchBarProps = {
+  query: string;
+  onChange: (value: string) => void;
+  total: number;
+  visible: number;
+};
+
+type CategoryOption = {
+  name: string;
+  count: number;
+};
+
+function TabNav({
+  active,
+  onChange,
+}: {
+  active: "player" | "library" | "accounts";
+  onChange: (tab: "player" | "library" | "accounts") => void;
+}) {
+  return (
+    <div className="flex gap-2">
+      {[
+        { id: "player", label: "Player" },
+        { id: "library", label: "Library" },
+        { id: "accounts", label: "Accounts" },
+      ].map((tab) => {
+        const isActive = active === tab.id;
+        return (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => onChange(tab.id as "library" | "accounts")}
+            className={[
+              "rounded-lg border px-3 py-2 text-sm font-semibold transition",
+              isActive
+                ? "border-primary/60 bg-primary/20 text-primary-50"
+                : "border-slate-700 bg-slate-800/60 text-slate-100 hover:border-primary/40 hover:bg-primary/10",
+            ].join(" ")}
+          >
+            {tab.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+type XtreamCredentials = {
+  name?: string;
+  server_url: string;
+  username: string;
+  password: string;
+};
+
+function XtreamImportForm({ onImported, notify }: XtreamImportFormProps) {
+  const [credentials, setCredentials] = useState<XtreamCredentials>({
+    server_url: "",
+    username: "",
+    password: "",
+  });
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  const handleSubmit = useCallback(
+    async (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      if (!credentials.server_url.trim() || !credentials.username.trim() || !credentials.password) {
+        console.warn("[XtreamImportForm] Server URL, username, and password are required.");
+        return;
+      }
+
+      try {
+        setIsSubmitting(true);
+        setFeedback(null);
+        const result = await invoke<XtreamImportResult>("import_xtream_account", {
+          server_url: credentials.server_url.trim(),
+          serverUrl: credentials.server_url.trim(), // compatibility for camelCase arg parsing
+          username: credentials.username.trim(),
+          userName: credentials.username.trim(),
+          password: credentials.password,
+          account_name: credentials.name?.trim(),
+          accountName: credentials.name?.trim(),
+        });
+        const expiryText =
+          result.expires_at != null
+            ? `Expires: ${new Date(result.expires_at * 1000).toLocaleString()}`
+            : "Expires: unknown";
+        setFeedback(
+          `Imported ${result.inserted} new channels, skipped ${result.skipped} existing out of ${result.total_remote} from provider. ${expiryText}`,
+        );
+        notify({
+          tone: "success",
+          message: `Imported ${result.inserted} channels; skipped ${result.skipped}`,
+        });
+        await Promise.resolve(onImported());
+      } catch (error) {
+        console.error("[XtreamImportForm] Failed to import channels", error);
+        setFeedback("Failed to import from Xtream account. Check credentials and server URL.");
+        notify({ tone: "error", message: "Xtream import failed. Check credentials/server URL." });
+      } finally {
+        setIsSubmitting(false);
+      }
+    },
+    [credentials, notify, onImported],
+  );
+
+  return (
+    <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-sm text-slate-200 shadow-inner">
+      <h2 className="text-base font-semibold text-slate-100">Xtream / XC Import</h2>
+      <p className="mt-1 text-slate-400">
+        Connect with your provider credentials (server URL, username, password) to pull your channel
+        lineup into the app.
+      </p>
+      <form onSubmit={handleSubmit} className="mt-4 grid gap-3 md:grid-cols-3">
+        <div className="flex flex-col gap-1 md:col-span-2">
+          <label htmlFor="xtream-name" className="text-xs uppercase tracking-wide text-slate-400">
+            Account Label (optional)
+          </label>
+          <input
+            id="xtream-name"
+            type="text"
+            value={credentials.name ?? ""}
+            onChange={(event) =>
+              setCredentials((prev) => ({ ...prev, name: event.currentTarget.value }))
+            }
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+            placeholder="e.g. Provider Main"
+          />
+        </div>
+        <div className="flex flex-col gap-1 md:col-span-2">
+          <label htmlFor="xtream-server" className="text-xs uppercase tracking-wide text-slate-400">
+            Server URL
+          </label>
+          <input
+            id="xtream-server"
+            type="url"
+            value={credentials.server_url}
+            onChange={(event) => {
+              const value = event.currentTarget?.value ?? "";
+              setCredentials((prev) => ({ ...prev, server_url: value }));
+            }}
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+            placeholder="https://example.com:8080"
+            required
+          />
+        </div>
+        <div className="flex flex-col gap-1">
+          <label htmlFor="xtream-username" className="text-xs uppercase tracking-wide text-slate-400">
+            Username
+          </label>
+          <input
+            id="xtream-username"
+            type="text"
+            value={credentials.username}
+            onChange={(event) => {
+              const value = event.currentTarget?.value ?? "";
+              setCredentials((prev) => ({ ...prev, username: value }));
+            }}
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+            placeholder="Your provider username"
+            required
+          />
+        </div>
+        <div className="flex flex-col gap-1 md:col-span-3">
+          <label htmlFor="xtream-password" className="text-xs uppercase tracking-wide text-slate-400">
+            Password
+          </label>
+          <input
+            id="xtream-password"
+            type="password"
+            value={credentials.password}
+            onChange={(event) => {
+              const value = event.currentTarget?.value ?? "";
+              setCredentials((prev) => ({ ...prev, password: value }));
+            }}
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+            placeholder="Your provider password"
+            required
+          />
+        </div>
+        <div className="md:col-span-3 flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            disabled={isSubmitting}
+            className="inline-flex items-center gap-2 rounded-lg border border-primary/60 bg-primary/30 px-4 py-2 text-sm font-semibold text-primary-foreground transition hover:bg-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {isSubmitting ? "Importing..." : "Import Channels"}
+          </button>
+          {feedback && <span className="text-xs text-slate-400">{feedback}</span>}
+        </div>
+      </form>
+    </section>
+  );
+}
+
+function AccountList({ accounts, onDeleted, notify }: AccountListProps) {
+  const handleDelete = useCallback(
+    async (id: number) => {
+      try {
+        await invoke("delete_account", { id });
+        notify({ tone: "info", message: "Account removed" });
+        await Promise.resolve(onDeleted());
+      } catch (error) {
+        console.error("[AccountList] Failed to delete account", error);
+        notify({ tone: "error", message: "Failed to delete account" });
+      }
+    },
+    [notify, onDeleted],
+  );
+
+  if (accounts.length === 0) {
+    return null;
+  }
+
+  return (
+    <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-sm text-slate-200 shadow-inner">
+      <h2 className="text-base font-semibold text-slate-100">Accounts</h2>
+      <p className="mt-1 text-slate-400">Stored Xtream accounts with expiry and status.</p>
+      <div className="mt-3 grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+        {accounts.map((account) => (
+          <div
+            key={account.id}
+            className="flex flex-col gap-1 rounded-lg border border-slate-700 bg-slate-800/60 p-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-semibold text-slate-100">{account.name}</div>
+              <button
+                type="button"
+                onClick={() => handleDelete(account.id)}
+                className="text-xs font-semibold uppercase tracking-wide text-rose-300 hover:text-rose-200"
+              >
+                Remove
+              </button>
+            </div>
+            <div className="text-xs text-slate-400 break-all">
+              {account.server_url} / {account.username}
+            </div>
+            <div className="text-xs text-slate-300">
+              Status: {account.status ?? "unknown"} · Expires:{" "}
+              {account.expires_at
+                ? new Date(account.expires_at * 1000).toLocaleString()
+                : "unknown"}
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function SearchBar({ query, onChange, total, visible }: SearchBarProps) {
+  const capped = visible < total;
+  return (
+    <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-sm text-slate-200 shadow-inner">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold text-slate-100">Channels</h2>
+          <p className="text-xs text-slate-400">
+            Showing {visible} of {total} {capped ? "(filter to see more)" : ""}
+          </p>
+        </div>
+        <input
+          type="search"
+          value={query}
+          onChange={(event) => onChange(event.currentTarget.value)}
+          className="w-full max-w-xs rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+          placeholder="Search channels, groups, accounts"
+        />
+      </div>
+    </section>
+  );
+}
+
+function CategoryList({
+  categories,
+  selected,
+  onSelect,
+  onClear,
+}: {
+  categories: CategoryOption[];
+  selected: string | null;
+  onSelect: (name: string) => void;
+  onClear: () => void;
+}) {
+  return (
+    <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-sm text-slate-200 shadow-inner">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold text-slate-100">Categories</h2>
+          <p className="text-xs text-slate-400">Tap a category to filter channels.</p>
+        </div>
+        <button
+          type="button"
+          onClick={onClear}
+          className="text-xs font-semibold uppercase tracking-wide text-primary-200 hover:text-primary-100"
+        >
+          Clear
+        </button>
+      </div>
+      <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-3 lg:grid-cols-4">
+        {categories.map((category) => {
+          const isActive = selected === category.name;
+          return (
+            <button
+              key={category.name}
+              type="button"
+              onClick={() => onSelect(category.name)}
+              className={[
+                "flex items-center justify-between rounded-lg border px-3 py-2 text-sm transition",
+                isActive
+                  ? "border-primary/60 bg-primary/20 text-primary-50"
+                  : "border-slate-700 bg-slate-800/60 text-slate-100 hover:border-primary/40 hover:bg-primary/10",
+              ].join(" ")}
+            >
+              <span className="truncate">{category.name}</span>
+              <span className="text-xs text-slate-400">{category.count}</span>
+            </button>
+          );
+        })}
+        {categories.length === 0 && (
+          <div className="col-span-full rounded-lg border border-dashed border-slate-700 bg-slate-800/40 px-3 py-2 text-xs text-slate-400">
+            No categories found.
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function FilterControls({
+  accounts,
+  selectedAccountId,
+  onSelectAccount,
+  mediaType,
+  onMediaTypeChange,
+  categoryQuery,
+  onCategoryQueryChange,
+}: {
+  accounts: AccountRecord[];
+  selectedAccountId: number | null;
+  onSelectAccount: (id: number | null) => void;
+  mediaType: "all" | "live" | "vod" | "series";
+  onMediaTypeChange: (value: "all" | "live" | "vod" | "series") => void;
+  categoryQuery: string;
+  onCategoryQueryChange: (value: string) => void;
+}) {
+  return (
+    <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-sm text-slate-200 shadow-inner">
+      <div className="grid gap-3 md:grid-cols-3">
+        <div className="flex flex-col gap-1">
+          <label className="text-xs uppercase tracking-wide text-slate-400">Account</label>
+          <select
+            value={selectedAccountId ?? ""}
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              onSelectAccount(value ? Number(value) : null);
+            }}
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+          >
+            <option value="">All Accounts</option>
+            {accounts.map((account) => (
+              <option key={account.id} value={account.id}>
+                {account.name} — {account.username}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="flex flex-col gap-1">
+          <label className="text-xs uppercase tracking-wide text-slate-400">Media Type</label>
+          <select
+            value={mediaType}
+            onChange={(event) =>
+              onMediaTypeChange(event.currentTarget.value as "all" | "live" | "vod" | "series")
+            }
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+          >
+            <option value="all">All</option>
+            <option value="live">Live TV</option>
+            <option value="vod">Movies</option>
+            <option value="series">TV Shows</option>
+          </select>
+        </div>
+        <div className="flex flex-col gap-1">
+          <label className="text-xs uppercase tracking-wide text-slate-400">Search Categories</label>
+          <input
+            type="search"
+            value={categoryQuery}
+            onChange={(event) => onCategoryQueryChange(event.currentTarget.value)}
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+            placeholder="Filter categories"
+          />
+        </div>
+      </div>
+    </section>
+  );
+}
+
+type ChannelDraft = {
+  name: string;
+  url: string;
+  logo: string;
+  group_name: string | null;
+  media_type: "live" | "vod" | "series";
+};
+
+function ChannelImportForm({ onChannelAdded, notify, accounts }: ChannelImportFormProps) {
+  const [formState, setFormState] = useState<ChannelDraft>({
     name: "",
     url: "",
     logo: "",
     group_name: null,
+    media_type: "live",
   });
+  const [accountId, setAccountId] = useState<number | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const handleSubmit = useCallback(
@@ -342,6 +917,7 @@ function ChannelImportForm({ onChannelAdded, preset }: ChannelImportFormProps) {
       event.preventDefault();
       if (!formState.name.trim() || !formState.url.trim()) {
         console.warn("[ChannelImportForm] Name and URL are required to add a channel.");
+        notify({ tone: "error", message: "Channel name and URL are required." });
         return;
       }
 
@@ -352,50 +928,34 @@ function ChannelImportForm({ onChannelAdded, preset }: ChannelImportFormProps) {
           url: formState.url.trim(),
           logo: formState.logo.trim(),
           group_name: formState.group_name ? formState.group_name.trim() : null,
+          account_id: accountId,
+          media_type: formState.media_type,
         });
         setFormState({
           name: "",
           url: "",
           logo: "",
           group_name: null,
+          media_type: "live",
         });
+        setAccountId(null);
         await Promise.resolve(onChannelAdded());
       } catch (error) {
         console.error("[ChannelImportForm] Failed to add channel", error);
+        notify({ tone: "error", message: "Failed to add channel" });
       } finally {
         setIsSubmitting(false);
       }
     },
-    [formState, onChannelAdded],
+    [formState, notify, onChannelAdded],
   );
-
-  const applyPreset = useCallback((seed: ChannelSeed) => {
-    setFormState({
-      name: seed.name,
-      url: seed.url,
-      logo: seed.logo,
-      group_name: seed.group_name,
-    });
-  }, []);
 
   return (
     <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-sm text-slate-200 shadow-inner">
       <h2 className="text-base font-semibold text-slate-100">Manage Channels</h2>
       <p className="mt-1 text-slate-400">
-        Add a custom IPTV channel or apply one of the presets below to populate your library.
+        Add a custom IPTV channel to populate your library.
       </p>
-      <div className="mt-3 flex flex-wrap gap-2">
-        {preset.map((seed) => (
-          <button
-            key={seed.url}
-            type="button"
-            onClick={() => applyPreset(seed)}
-            className="rounded-md border border-slate-700 bg-slate-800/60 px-3 py-1 text-xs font-medium text-slate-200 transition hover:border-primary/60 hover:bg-primary/20"
-          >
-            Use {seed.name}
-          </button>
-        ))}
-      </div>
       <form onSubmit={handleSubmit} className="mt-4 grid gap-3 md:grid-cols-2">
         <div className="flex flex-col gap-1">
           <label htmlFor="channel-name" className="text-xs uppercase tracking-wide text-slate-400">
@@ -405,9 +965,10 @@ function ChannelImportForm({ onChannelAdded, preset }: ChannelImportFormProps) {
             id="channel-name"
             type="text"
             value={formState.name}
-            onChange={(event) =>
-              setFormState((prev) => ({ ...prev, name: event.currentTarget.value }))
-            }
+            onChange={(event) => {
+              const value = event.currentTarget?.value ?? "";
+              setFormState((prev) => ({ ...prev, name: value }));
+            }}
             className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
             placeholder="e.g. Discovery HD"
             required
@@ -421,12 +982,54 @@ function ChannelImportForm({ onChannelAdded, preset }: ChannelImportFormProps) {
             id="channel-group"
             type="text"
             value={formState.group_name ?? ""}
-            onChange={(event) =>
-              setFormState((prev) => ({ ...prev, group_name: event.currentTarget.value || null }))
-            }
+            onChange={(event) => {
+              const value = event.currentTarget?.value ?? "";
+              setFormState((prev) => ({ ...prev, group_name: value || null }));
+            }}
             className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
             placeholder="e.g. Documentary"
           />
+        </div>
+        <div className="flex flex-col gap-1">
+          <label htmlFor="channel-type" className="text-xs uppercase tracking-wide text-slate-400">
+            Media Type
+          </label>
+          <select
+            id="channel-type"
+            value={formState.media_type}
+            onChange={(event) =>
+              setFormState((prev) => ({
+                ...prev,
+                media_type: event.currentTarget.value as "live" | "vod" | "series",
+              }))
+            }
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+          >
+            <option value="live">Live TV</option>
+            <option value="vod">Movie</option>
+            <option value="series">TV Show</option>
+          </select>
+        </div>
+        <div className="flex flex-col gap-1">
+          <label htmlFor="channel-account" className="text-xs uppercase tracking-wide text-slate-400">
+            Account (optional)
+          </label>
+          <select
+            id="channel-account"
+            value={accountId ?? ""}
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              setAccountId(value ? Number(value) : null);
+            }}
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+          >
+            <option value="">Unassigned</option>
+            {accounts.map((account) => (
+              <option key={account.id} value={account.id}>
+                {account.name} — {account.username}
+              </option>
+            ))}
+          </select>
         </div>
         <div className="flex flex-col gap-1 md:col-span-2">
           <label htmlFor="channel-url" className="text-xs uppercase tracking-wide text-slate-400">
@@ -436,9 +1039,10 @@ function ChannelImportForm({ onChannelAdded, preset }: ChannelImportFormProps) {
             id="channel-url"
             type="url"
             value={formState.url}
-            onChange={(event) =>
-              setFormState((prev) => ({ ...prev, url: event.currentTarget.value }))
-            }
+            onChange={(event) => {
+              const value = event.currentTarget?.value ?? "";
+              setFormState((prev) => ({ ...prev, url: value }));
+            }}
             className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
             placeholder="https://example.com/stream.m3u8"
             required
@@ -452,9 +1056,10 @@ function ChannelImportForm({ onChannelAdded, preset }: ChannelImportFormProps) {
             id="channel-logo"
             type="url"
             value={formState.logo}
-            onChange={(event) =>
-              setFormState((prev) => ({ ...prev, logo: event.currentTarget.value }))
-            }
+            onChange={(event) => {
+              const value = event.currentTarget?.value ?? "";
+              setFormState((prev) => ({ ...prev, logo: value }));
+            }}
             className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
             placeholder="https://example.com/logo.png"
           />
@@ -521,76 +1126,6 @@ function formatStreamUrl(url?: string | null): string | undefined {
     return undefined;
   }
   return url.length > 48 ? `${url.slice(0, 45)}…` : url;
-}
-
-function createPlayIcon() {
-  return (
-    <svg
-      className="h-full w-full"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      role="img"
-      aria-hidden="true"
-    >
-      <path d="M7 5.337c0-.771.83-1.256 1.5-.864l9 4.663a1 1 0 0 1 0 1.749l-9 4.662A1 1 0 0 1 7 14.586V5.337Z" />
-    </svg>
-  );
-}
-
-function createPauseIcon() {
-  return (
-    <svg
-      className="h-full w-full"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      role="img"
-      aria-hidden="true"
-    >
-      <path d="M8 5a1 1 0 0 1 1 1v12a1 1 0 0 1-2 0V6a1 1 0 0 1 1-1Zm8 0a1 1 0 0 1 1 1v12a1 1 0 0 1-2 0V6a1 1 0 0 1 1-1Z" />
-    </svg>
-  );
-}
-
-function createStopIcon() {
-  return (
-    <svg
-      className="h-full w-full"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      role="img"
-      aria-hidden="true"
-    >
-      <path d="M6 6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V6Z" />
-    </svg>
-  );
-}
-
-function createVolumeIcon() {
-  return (
-    <svg
-      className="h-full w-full"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      role="img"
-      aria-hidden="true"
-    >
-      <path d="M4.5 10.5a1.5 1.5 0 0 0 0 3h1.707l2.853 2.854A.5.5 0 0 0 10 16V8a.5.5 0 0 0-.84-.36L6.207 10.5H4.5Zm11.55-3.692a1 1 0 1 1 1.4-1.43 8 8 0 0 1 0 11.244 1 1 0 0 1-1.4-1.43 6 6 0 0 0 0-8.384Zm-2.8 2.79a1 1 0 0 1 1.4-1.43 4 4 0 0 1 0 5.664 1 1 0 0 1-1.4-1.43 2 2 0 0 0 0-2.804Z" />
-    </svg>
-  );
-}
-
-function createFullscreenIcon() {
-  return (
-    <svg
-      className="h-full w-full"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      role="img"
-      aria-hidden="true"
-    >
-      <path d="M5 5a1 1 0 0 1 1-1h4a1 1 0 1 1 0 2H7v3a1 1 0 1 1-2 0V5Zm13 0v4a1 1 0 1 1-2 0V6h-3a1 1 0 1 1 0-2h4a1 1 0 0 1 1 1Zm0 14a1 1 0 0 0 1-1v-4a1 1 0 1 0-2 0v3h-3a1 1 0 1 0 0 2h4Zm-12-4a1 1 0 0 0-2 0v4a1 1 0 0 0 1 1h4a1 1 0 1 0 0-2H6v-3Z" />
-    </svg>
-  );
 }
 
 export default App;

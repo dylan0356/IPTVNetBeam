@@ -107,10 +107,8 @@ fn run_mpv_loop(
 
     // Keep mpv alive without auto-closing the window.
     let _ = builder.set_option("idle", "yes");
-    let _ = builder.set_option("force-window", "no");
+    let _ = builder.set_option("force-window", "yes");
     let _ = builder.set_option("keep-open", "yes");
-    // Prevent mpv from creating its own window since rendering is currently handled separately.
-    let _ = builder.set_option("vo", "gpu");
 
     let mut mpv = match builder.build() {
         Ok(player) => {

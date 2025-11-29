@@ -1,5 +1,4 @@
 import { useCallback } from "react";
-import { invoke } from "@tauri-apps/api/tauri";
 
 export type ChannelRecord = {
   id: number;
@@ -7,54 +6,35 @@ export type ChannelRecord = {
   url: string;
   logo: string;
   group_name: string | null;
+  account_id?: number | null;
+  account_name?: string | null;
+  media_type?: string | null;
 };
 
-export type ChannelSeed = {
+type CategoryOption = {
   name: string;
-  url: string;
-  logo: string;
-  group_name: string | null;
+  count: number;
 };
-
-export const CHANNEL_IMPORT_PRESET: ChannelSeed[] = [
-  {
-    name: "Global News 24",
-    url: "https://example.com/streams/global-news.m3u8",
-    logo: "https://dummyimage.com/64x64/2563eb/0f172a.png&text=GN",
-    group_name: "News",
-  },
-  {
-    name: "Retro Cinema",
-    url: "https://example.com/streams/retro-cinema.m3u8",
-    logo: "https://dummyimage.com/64x64/22d3ee/0f172a.png&text=RC",
-    group_name: "Movies",
-  },
-  {
-    name: "Sports Arena HD",
-    url: "https://example.com/streams/sports-arena.m3u8",
-    logo: "https://dummyimage.com/64x64/f97316/0f172a.png&text=SA",
-    group_name: "Sports",
-  },
-  {
-    name: "Lo-Fi Lounge",
-    url: "https://example.com/streams/lofi-lounge.m3u8",
-    logo: "https://dummyimage.com/64x64/22c55e/0f172a.png&text=LL",
-    group_name: "Music",
-  },
-  {
-    name: "Kids Club",
-    url: "https://example.com/streams/kids-club.m3u8",
-    logo: "https://dummyimage.com/64x64/facc15/0f172a.png&text=KC",
-    group_name: "Family",
-  },
-];
 
 type ChannelListProps = {
   channels: ChannelRecord[];
   activeChannelId?: number;
   onChannelSelected?: (channel: ChannelRecord) => void;
   onChannelDeleted?: (channel: ChannelRecord) => void;
-  onImportSample?: () => void;
+  onChannelPlay?: (channel: ChannelRecord) => void;
+  searchQuery: string;
+  onSearchChange: (value: string) => void;
+  categoryQuery: string;
+  onCategoryQueryChange: (value: string) => void;
+  categories: CategoryOption[];
+  selectedCategory: string | null;
+  onSelectCategory: (name: string) => void;
+  onClearCategory: () => void;
+  accounts: Array<{ id: number; name: string; username: string }>;
+  selectedAccountId: number | null;
+  onSelectAccount: (id: number | null) => void;
+  mediaType: "all" | "live" | "vod" | "series";
+  onMediaTypeChange: (value: "all" | "live" | "vod" | "series") => void;
 };
 
 export function ChannelList({
@@ -62,19 +42,27 @@ export function ChannelList({
   activeChannelId,
   onChannelSelected,
   onChannelDeleted,
-  onImportSample,
+  onChannelPlay,
+  searchQuery,
+  onSearchChange,
+  categoryQuery,
+  onCategoryQueryChange,
+  categories,
+  selectedCategory,
+  onSelectCategory,
+  onClearCategory,
+  accounts,
+  selectedAccountId,
+  onSelectAccount,
+  mediaType,
+  onMediaTypeChange,
 }: ChannelListProps) {
   const handlePlay = useCallback(
-    async (channel: ChannelRecord) => {
-      try {
-        const result = await invoke("play_channel", { url: channel.url });
-        console.info(`[ChannelList] play_channel dispatched`, { channel, result });
-        onChannelSelected?.(channel);
-      } catch (error) {
-        console.error(`[ChannelList] Failed to play channel`, { channel, error });
-      }
+    (channel: ChannelRecord) => {
+      onChannelSelected?.(channel);
+      onChannelPlay?.(channel);
     },
-    [onChannelSelected],
+    [onChannelPlay, onChannelSelected],
   );
 
   return (
@@ -84,18 +72,103 @@ export function ChannelList({
           <p className="text-xs uppercase tracking-wider text-slate-400">Channels</p>
           <h2 className="text-lg font-semibold text-slate-100">Channel List</h2>
         </div>
-        <div className="flex flex-col items-end gap-1">
-          <span className="rounded-full bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-300">
-            {channels.length}
-          </span>
-          {onImportSample && (
+        <span className="rounded-full bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-300">
+          {channels.length}
+        </span>
+      </div>
+      <div className="space-y-3 px-4 pb-4">
+        <div className="flex flex-col gap-2">
+          <label className="text-[11px] uppercase tracking-wide text-slate-400">Search</label>
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(event) => onSearchChange(event.currentTarget.value)}
+            className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+            placeholder="Search channels"
+          />
+        </div>
+        <div className="flex flex-col gap-2">
+          <label className="text-[11px] uppercase tracking-wide text-slate-400">Account</label>
+          <select
+            value={selectedAccountId ?? ""}
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              onSelectAccount(value ? Number(value) : null);
+            }}
+            className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+          >
+            <option value="">All Accounts</option>
+            {accounts.map((account) => (
+              <option key={account.id} value={account.id}>
+                {account.name} — {account.username}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="flex flex-col gap-2">
+          <label className="text-[11px] uppercase tracking-wide text-slate-400">Media Type</label>
+          <select
+            value={mediaType}
+            onChange={(event) =>
+              onMediaTypeChange(event.currentTarget.value as "all" | "live" | "vod" | "series")
+            }
+            className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+          >
+            <option value="all">All</option>
+            <option value="live">Live TV</option>
+            <option value="vod">Movies</option>
+            <option value="series">TV Shows</option>
+          </select>
+        </div>
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between text-[11px] uppercase tracking-wide text-slate-400">
+            <span>Categories</span>
             <button
               type="button"
-              onClick={onImportSample}
-              className="rounded-lg border border-primary/60 bg-primary/25 px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-primary-foreground/90 transition hover:bg-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+              onClick={onClearCategory}
+              className="text-primary-200 hover:text-primary-100"
             >
-              Import Samples
+              Clear
             </button>
+          </div>
+          <input
+            type="search"
+            value={categoryQuery}
+            onChange={(event) => onCategoryQueryChange(event.currentTarget.value)}
+            className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus-visible:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+            placeholder="Search categories"
+          />
+          {categories.length > 10 && categoryQuery.trim().length === 0 ? (
+            <div className="rounded-lg border border-dashed border-slate-700 bg-slate-900/60 px-3 py-2 text-xs text-slate-400">
+              Too many categories to display. Start typing to filter.
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2">
+              {categories.map((category) => {
+                const isActive = selectedCategory === category.name;
+                return (
+                  <button
+                    key={category.name}
+                    type="button"
+                    onClick={() => onSelectCategory(category.name)}
+                    className={[
+                      "flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs transition",
+                      isActive
+                        ? "border-primary/60 bg-primary/20 text-primary-50"
+                        : "border-slate-700 bg-slate-800/60 text-slate-100 hover:border-primary/40 hover:bg-primary/10",
+                    ].join(" ")}
+                  >
+                    <span className="truncate">{category.name}</span>
+                    <span className="text-[10px] text-slate-400">{category.count}</span>
+                  </button>
+                );
+              })}
+              {categories.length === 0 && (
+                <div className="col-span-full rounded-lg border border-dashed border-slate-700 bg-slate-900/60 px-3 py-2 text-xs text-slate-400">
+                  No categories found.
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>
@@ -129,6 +202,14 @@ export function ChannelList({
                         {channel.group_name}
                       </span>
                     )}
+                    {channel.account_name && (
+                      <span className="text-[11px] text-slate-500">{channel.account_name}</span>
+                    )}
+                    {channel.media_type && (
+                      <span className="text-[10px] uppercase tracking-wide text-primary-200">
+                        {channel.media_type}
+                      </span>
+                    )}
                   </div>
                 </button>
                 <div className="flex flex-col items-end gap-1">
@@ -155,7 +236,7 @@ export function ChannelList({
         })}
         {channels.length === 0 && (
           <li className="rounded-xl border border-dashed border-slate-700 bg-slate-900/60 px-4 py-6 text-center text-sm text-slate-400">
-            No channels available. Use the import button or add a channel to get started.
+            No channels available. Add a channel to get started.
           </li>
         )}
       </ul>
