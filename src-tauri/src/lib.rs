@@ -588,9 +588,15 @@ pub fn run() {
             initialize_database(app)?;
             let app_handle = app.app_handle();
             initialize_mpv(&app_handle)?;
-            let proxy = start_proxy_server().map_err(|err| {
-                tauri::Error::Setup(format!("Failed to start proxy server: {err}"))
-            })?;
+            let proxy = match tauri::async_runtime::block_on(start_proxy_server()) {
+                Ok(p) => p,
+                Err(err) => {
+                    let setup_err: Box<dyn std::error::Error + Send + Sync> = Box::new(
+                        std::io::Error::new(std::io::ErrorKind::Other, format!("Proxy error: {err}")),
+                    );
+                    return Err(setup_err);
+                }
+            };
             app.manage(proxy);
             Ok(())
         })

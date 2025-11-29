@@ -107,7 +107,7 @@ fn run_mpv_loop(
 
     // Keep mpv alive without auto-closing the window.
     let _ = builder.set_option("idle", "yes");
-    let _ = builder.set_option("force-window", "yes");
+    let _ = builder.set_option("force-window", "no");
     let _ = builder.set_option("keep-open", "yes");
 
     let mut mpv = match builder.build() {

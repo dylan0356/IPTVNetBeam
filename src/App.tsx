@@ -48,6 +48,13 @@ function App() {
   const [mediaType, setMediaType] = useState<"all" | "live" | "vod" | "series">("all");
   const [activeTab, setActiveTab] = useState<"player" | "library" | "accounts">("player");
 
+  const pushToast = useCallback((toast: Omit<Toast, "id">) => {
+    setToasts((prev) => {
+      const nextId = prev.length > 0 ? prev[prev.length - 1].id + 1 : 1;
+      return [...prev, { ...toast, id: nextId }];
+    });
+  }, []);
+
   const handlePlayChannel = useCallback(
     async (channel: ChannelRecord) => {
       if (!channel.url) {
@@ -67,13 +74,6 @@ function App() {
     },
     [pushToast],
   );
-
-  const pushToast = useCallback((toast: Omit<Toast, "id">) => {
-    setToasts((prev) => {
-      const nextId = prev.length > 0 ? prev[prev.length - 1].id + 1 : 1;
-      return [...prev, { ...toast, id: nextId }];
-    });
-  }, []);
 
   useEffect(() => {
     if (toasts.length === 0) return;
@@ -195,9 +195,6 @@ function App() {
         activeChannelId={selectedChannel?.id}
         onChannelSelected={(channel) => setSelectedChannelId(channel.id)}
         onChannelDeleted={handleDeleteChannel}
-        onChannelPlay={async (channel) => {
-          await handlePlayChannel(channel);
-        }}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         categoryQuery={categoryQuery}
@@ -211,9 +208,7 @@ function App() {
         onSelectAccount={setSelectedAccountId}
         mediaType={mediaType}
         onMediaTypeChange={setMediaType}
-        onChannelPlay={async (channel) => {
-          await handlePlayChannel(channel);
-        }}
+        onChannelPlay={handlePlayChannel}
       />
 
       <div className="flex flex-1 flex-col">
@@ -335,10 +330,7 @@ function VideoPlayer({
   playback,
   onPlaybackChange,
   notify,
-}: VideoPlayerProps & {
-  onPlaybackChange: (snapshot: PlaybackSnapshot) => void;
-  notify: (toast: Omit<Toast, "id">) => void;
-}) {
+}: VideoPlayerProps) {
   const channelName = channel?.name ?? "Unknown Channel";
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [currentUrl, setCurrentUrl] = useState<string | null>(playback.url ?? null);
@@ -354,61 +346,73 @@ function VideoPlayer({
     if (!currentUrl) {
       videoEl.removeAttribute("src");
       videoEl.load();
-      onPlaybackChange({ state: "idle", url: null });
       return;
     }
 
     const url = currentUrl;
     let hls: Hls | null = null;
+    let hasFailed = false;
 
     const attach = () => {
       if (videoEl.canPlayType("application/vnd.apple.mpegurl")) {
+        videoEl.muted = true;
         videoEl.src = url;
         videoEl.load();
-        void videoEl.play().catch((err) => {
-          console.error("[VideoPlayer] play failed", err);
-          notify({
-            tone: "error",
-            message: "Playback blocked. Click play or unmute to start.",
+        const playPromise = videoEl.play();
+        if (playPromise && typeof playPromise.catch === "function") {
+          playPromise.catch((err: unknown) => {
+            if (hasFailed) return;
+            hasFailed = true;
+            console.error("[VideoPlayer] play failed", err);
+            notify({
+              tone: "error",
+              message: "Playback blocked. Click play or unmute to start.",
+            });
+            onPlaybackChange({ state: "stopped", url: null });
           });
-          onPlaybackChange({ state: "stopped", url });
-        });
+        }
       } else if (Hls.isSupported()) {
         hls = new Hls();
         hls.loadSource(url);
         hls.attachMedia(videoEl);
         hls.on(Hls.Events.ERROR, (_, data) => {
           if (data.fatal) {
+            if (hasFailed) return;
+            hasFailed = true;
             console.error("[VideoPlayer] HLS fatal error", data);
             notify({ tone: "error", message: "Stream error. Cannot play this channel." });
-            onPlaybackChange({ state: "stopped", url });
+            onPlaybackChange({ state: "stopped", url: null });
           }
         });
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           videoEl.muted = true;
-          void videoEl.play().catch((err) => {
-            console.error("[VideoPlayer] play failed", err);
-            notify({
-              tone: "error",
-              message: "Playback blocked. Click play or unmute to start.",
+          const playPromise = videoEl.play();
+          if (playPromise && typeof playPromise.catch === "function") {
+            playPromise.catch((err: unknown) => {
+              if (hasFailed) return;
+              hasFailed = true;
+              console.error("[VideoPlayer] play failed", err);
+              notify({
+                tone: "error",
+                message: "Playback blocked. Click play or unmute to start.",
+              });
+              onPlaybackChange({ state: "stopped", url: null });
             });
-            onPlaybackChange({ state: "stopped", url });
-          });
+          }
         });
       } else {
         notify({ tone: "error", message: "HLS not supported in this environment." });
-        onPlaybackChange({ state: "stopped", url });
+        onPlaybackChange({ state: "stopped", url: null });
       }
     };
 
-    onPlaybackChange({ state: "loading", url });
     attach();
 
     const onPlay = () => onPlaybackChange({ state: "playing", url });
     const onPause = () => onPlaybackChange({ state: "paused", url });
-    const onEnded = () => onPlaybackChange({ state: "stopped", url });
+    const onEnded = () => onPlaybackChange({ state: "stopped", url: null });
     const onError = () => {
-      onPlaybackChange({ state: "stopped", url });
+      onPlaybackChange({ state: "stopped", url: null });
       notify({ tone: "error", message: "Playback error on this stream." });
     };
 
@@ -444,14 +448,22 @@ function VideoPlayer({
   return (
     <section className="mx-auto flex w-full max-w-5xl flex-col gap-4">
       <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-950 shadow-lg">
-        <div className="flex h-full w-full items-center justify-center bg-black text-sm text-slate-200">
-          <div className="space-y-2 text-center">
-            <p className="text-base font-semibold">Playback in MPV window</p>
-            <p className="text-xs text-slate-400">
-              Select a channel to start. MPV will handle the stream in its window.
-            </p>
+        {currentUrl ? (
+          <video
+            ref={videoRef}
+            className="h-full w-full bg-black object-contain"
+            controls
+            autoPlay
+            playsInline
+          />
+        ) : (
+          <div className="flex h-full w-full items-center justify-center bg-black text-sm text-slate-200">
+            <div className="space-y-2 text-center">
+              <p className="text-base font-semibold">No stream loaded</p>
+              <p className="text-xs text-slate-400">Select a channel to start playback.</p>
+            </div>
           </div>
-        </div>
+        )}
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/10 to-transparent" />
         <div className="absolute bottom-4 left-4 right-4 flex items-center justify-between rounded-lg bg-slate-950/70 px-4 py-3 text-sm text-slate-200 backdrop-blur">
           <div>

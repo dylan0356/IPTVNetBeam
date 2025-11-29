@@ -1,7 +1,6 @@
 use axum::{
-    body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -52,10 +51,14 @@ pub async fn start_proxy_server() -> Result<ProxyHandle, String> {
 
     let server_state = state.clone();
     tokio::spawn(async move {
-        if let Err(err) = axum::Server::bind(&addr)
-            .serve(router.into_make_service())
-            .await
-        {
+        let listener = match tokio::net::TcpListener::bind(&addr).await {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("[proxy] failed to bind: {err}");
+                return;
+            }
+        };
+        if let Err(err) = axum::serve(listener, router).await {
             eprintln!("[proxy] server error: {err}");
         }
     });
@@ -145,11 +148,13 @@ async fn handle_segment(
     let headers = res.headers().clone();
     let bytes = res.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
 
-    let mut response = (status, bytes).into_response();
+    let mut builder = axum::http::Response::builder().status(status);
     if let Some(content_type) = headers.get(axum::http::header::CONTENT_TYPE) {
-        response.headers_mut().insert(axum::http::header::CONTENT_TYPE, content_type.clone());
+        builder = builder.header(axum::http::header::CONTENT_TYPE, content_type.clone());
     }
-    Ok(response)
+    builder
+        .body(axum::body::Body::from(bytes))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 fn rewrite_playlist(
